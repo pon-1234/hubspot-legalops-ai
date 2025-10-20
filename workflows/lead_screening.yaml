@@ -1,0 +1,258 @@
+main:
+  params: [event]
+  steps:
+    - init:
+        assign:
+          - raw_body: $${string(decodeBase64(event.data.message.data))}
+          - events: $${json(raw_body)}
+          - event: $${events[0]}
+          - deal_id: $${event.objectId}
+          - portal_id: $${event.portalId}
+          - occurred_at: $${event.occurredAt}
+
+    - openai_key:
+        call: accessSecret
+        args:
+          name: "openai_api_key"
+
+    - hubspot_token:
+        call: accessSecret
+        args:
+          name: "hubspot_private_token"
+
+    - slack_token:
+        call: accessSecret
+        args:
+          name: "slack_bot_token"
+
+    - tavily_key:
+        try:
+          call: accessSecret
+          args:
+            name: "tavily_api_key"
+        except:
+          as: error
+          steps:
+            - noop:
+                assign:
+                  - tavily_key: ""
+
+    - get_deal:
+        call: http.get
+        args:
+          url: $${"https://api.hubapi.com/crm/v3/objects/deals/" + string(deal_id) + "?associations=companies,contacts&properties=dealname,amount,dealstage,hs_object_id,website"}
+          headers:
+            Authorization: $${"Bearer " + hubspot_token}
+        result: deal_response
+
+    - dlp_mask:
+        call: http.post
+        args:
+          url: $${"https://dlp.googleapis.com/v2/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/locations/global/content:deidentify"}
+          auth:
+            type: OAuth2
+          headers:
+            Content-Type: "application/json"
+          body:
+            item:
+              value: $${string(deal_response.body)}
+            deidentifyConfig:
+              infoTypeTransformations:
+                transformations:
+                  - primitiveTransformation:
+                      characterMaskConfig:
+                        maskingCharacter: "*"
+                        numberToMask: 8
+        result: dlp_response
+
+    - maybe_search:
+        switch:
+          - condition: $${tavily_key != ""}
+            steps:
+              - tavily_search:
+                  call: http.post
+                  args:
+                    url: "https://api.tavily.com/search"
+                    headers:
+                      Content-Type: "application/json"
+                      X-API-Key: $${tavily_key}
+                    body:
+                      query: $${"site:" + deal_response.body.properties.dealname + " " + deal_response.body.properties.dealname + " 会社 事業 内容 規約 口コミ 行政処分"}
+                      search_depth: "basic"
+                      max_results: 8
+                  result: tavily_response
+              - set_results:
+                  assign:
+                    - candidate_urls: $${map(tavily_response.body.results, r -> r.url)}
+          - condition: true
+            steps:
+              - default_results:
+                  assign:
+                    - candidate_urls: []
+
+    - openai_request:
+        call: http.post
+        args:
+          url: "https://api.openai.com/v1/chat/completions"
+          headers:
+            Authorization: $${"Bearer " + openai_key}
+            Content-Type: "application/json"
+          body:
+            model: "gpt-4o-mini"
+            temperature: 0.2
+            response_format:
+              type: "json_schema"
+              json_schema:
+                name: "LegalCheck"
+                schema:
+                  type: "object"
+                  properties:
+                    verdict:
+                      type: "string"
+                      enum: ["OK", "NG", "REVIEW"]
+                    confidence:
+                      type: "number"
+                    risk_labels:
+                      type: "array"
+                      items:
+                        type: "string"
+                    reasons:
+                      type: "array"
+                      items:
+                        type: "string"
+                    citations:
+                      type: "array"
+                      items:
+                        type: "string"
+                  required: ["verdict", "confidence", "reasons"]
+            messages:
+              - role: "system"
+                content: "あなたはSaaS企業の法務部を補助するスクリーニングAIです。日本法・各種規制に照らして広告/薬機/賭博/資金決済/投資助言/古物/風営/特商/個人情報など主要リスクを簡易チェックし、根拠URLが無い場合はREVIEWを返します。"
+              - role: "user"
+                content:
+                  - type: "text"
+                    text: $${"案件情報(マスク済):\n" + string(dlp_response.body.item.value) + "\n候補URL:\n" + join(candidate_urls, "\n")}
+        result: openai_response
+
+    - parse_model:
+        assign:
+          - model_payload: $${json(openai_response.body.choices[0].message.content)}
+          - verdict: $${model_payload.verdict}
+          - risk_score: $${model_payload.confidence}
+          - risk_labels: $${default(model_payload.risk_labels, [])}
+          - reasons: $${default(model_payload.reasons, [])}
+          - citations: $${default(model_payload.citations, [])}
+
+    - write_bigquery:
+        call: http.post
+        args:
+          url: $${"https://bigquery.googleapis.com/bigquery/v2/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/datasets/legal_check/tables/lead_checks/insertAll"}
+          auth:
+            type: OAuth2
+          body:
+            rows:
+              - insertId: $${string(deal_id)}
+                json:
+                  deal_id: $${string(deal_id)}
+                  portal_id: $${int(portal_id)}
+                  occurred_at: $${time.format(occurred_at)}
+                  company_name: $${deal_response.body.properties.dealname}
+                  website: $${deal_response.body.properties.website}
+                  risk_score: $${float(risk_score)}
+                  decision: $${verdict}
+                  risk_labels: $${risk_labels}
+                  reasons: $${reasons}
+                  citations: $${citations}
+                  sanctions_match: false
+                  slack_channel: "${slack_channel_id}"
+                  raw_event: $${events}
+                  masked_input: $${dlp_response.body.item}
+                  model_name: "gpt-4o-mini"
+                  received_at: $${time.now()}
+                  processed_at: $${time.now()}
+        result: bq_response
+
+    - slack_post:
+        call: http.post
+        args:
+          url: "https://slack.com/api/chat.postMessage"
+          headers:
+            Authorization: $${"Bearer " + slack_token}
+            Content-Type: "application/json"
+          body:
+            channel: "${slack_channel_id}"
+            text: "新規取引の簡易リーガルチェック結果"
+            blocks:
+              - type: section
+                text:
+                  type: mrkdwn
+                  text: $${"*Deal:* " + string(deal_id) + "\n*判定:* " + verdict + " (" + string(round(float(risk_score) * 100)) + "%)"}
+              - type: context
+                elements:
+                  - type: mrkdwn
+                    text: $${"根拠: " + join(take(citations, 3), "  ")}
+        result: slack_response
+
+    - slack_follow_up:
+        switch:
+          - condition: $${verdict == "OK"}
+            steps:
+              - react_ok:
+                  call: http.post
+                  args:
+                    url: "https://slack.com/api/reactions.add"
+                    headers:
+                      Authorization: $${"Bearer " + slack_token}
+                      Content-Type: "application/json"
+                    body:
+                      name: "black_circle"
+                      channel: "${slack_channel_id}"
+                      timestamp: $${slack_response.body.ts}
+          - condition: true
+            steps:
+              - thread_reason:
+                  call: http.post
+                  args:
+                    url: "https://slack.com/api/chat.postMessage"
+                    headers:
+                      Authorization: $${"Bearer " + slack_token}
+                      Content-Type: "application/json"
+                    body:
+                      channel: "${slack_channel_id}"
+                      thread_ts: $${slack_response.body.ts}
+                      text: $${"理由:\n• " + join(reasons, "\n• ") + "\n根拠: " + join(take(citations, 5), "  ")}
+
+    - update_hubspot:
+        call: http.patch
+        args:
+          url: $${"https://api.hubapi.com/crm/v3/objects/deals/" + string(deal_id)}
+          headers:
+            Authorization: $${"Bearer " + hubspot_token}
+            Content-Type: "application/json"
+          body:
+            properties:
+              legal_check_status: $${verdict}
+              legal_check_score: $${float(risk_score)}
+              legal_check_reason: $${join(reasons, "\n")}
+              legal_check_evidence_urls: $${join(citations, "\n")}
+              legal_checked_at: $${time.now()}
+
+    - done:
+        return: "ok"
+
+subworkflows:
+  accessSecret:
+    params: [name]
+    steps:
+      - fetch:
+          call: http.get
+          args:
+            url: $${"https://secretmanager.googleapis.com/v1/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/secrets/" + name + "/versions/latest:access"}
+            auth:
+              type: OAuth2
+          result: response
+      - decode:
+          assign:
+            - secret_value: $${string(decodeBase64(response.body.payload.data))}
+      - done:
+          return: $${secret_value}

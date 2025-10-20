@@ -1,0 +1,16 @@
+{
+  "eventId": "sample-execution",
+  "eventType": "google.cloud.pubsub.topic.v1.messagePublished",
+  "source": "//pubsub.googleapis.com/projects/YOUR_PROJECT/topics/leads.raw",
+  "specVersion": "1.0",
+  "time": "2024-04-01T12:35:01.000Z",
+  "data": {
+    "message": {
+      "data": "W3siZXZlbnRJZCI6ICJhYmNkLTEyMzQiLCAib2JqZWN0SWQiOiAxMjM0NTYsICJwb3J0YWxJZCI6IDk4NzY1NCwgIm9jY3VycmVkQXQiOiAiMjAyNC0wNC0wMVQxMjozNDo1Ni4wMDBaIiwgInN1YnNjcmlwdGlvblR5cGUiOiAiZGVhbC5jcmVhdGlvbiIsICJhdHRlbXB0TnVtYmVyIjogMH1d",
+      "messageId": "1",
+      "publishTime": "2024-04-01T12:35:00.000Z",
+      "attributes": {}
+    },
+    "subscription": "projects/YOUR_PROJECT/subscriptions/leads.raw.sub"
+  }
+}

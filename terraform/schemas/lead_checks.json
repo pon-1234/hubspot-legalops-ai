@@ -1,0 +1,20 @@
+[
+  {"name": "deal_id", "type": "STRING", "mode": "REQUIRED"},
+  {"name": "portal_id", "type": "INT64"},
+  {"name": "occurred_at", "type": "TIMESTAMP"},
+  {"name": "company_name", "type": "STRING"},
+  {"name": "website", "type": "STRING"},
+  {"name": "risk_score", "type": "FLOAT"},
+  {"name": "decision", "type": "STRING"},
+  {"name": "risk_labels", "type": "STRING", "mode": "REPEATED"},
+  {"name": "reasons", "type": "STRING", "mode": "REPEATED"},
+  {"name": "citations", "type": "STRING", "mode": "REPEATED"},
+  {"name": "sanctions_match", "type": "BOOL"},
+  {"name": "slack_channel", "type": "STRING"},
+  {"name": "slack_ts", "type": "STRING"},
+  {"name": "raw_event", "type": "JSON"},
+  {"name": "masked_input", "type": "JSON"},
+  {"name": "model_name", "type": "STRING"},
+  {"name": "received_at", "type": "TIMESTAMP"},
+  {"name": "processed_at", "type": "TIMESTAMP"}
+]
