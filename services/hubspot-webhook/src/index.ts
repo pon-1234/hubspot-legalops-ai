@@ -48,8 +48,9 @@ function isTimestampFresh(timestamp: string, maximumSkewSeconds: number): boolea
     return false;
   }
 
+  const requestSeconds = requestTime > 10_000_000_000 ? Math.floor(requestTime / 1000) : requestTime;
   const nowSeconds = Math.floor(Date.now() / 1000);
-  return Math.abs(nowSeconds - requestTime) <= maximumSkewSeconds;
+  return Math.abs(nowSeconds - requestSeconds) <= maximumSkewSeconds;
 }
 
 function verifyHubSpotSignature(
@@ -109,6 +110,7 @@ app.post("/webhook/hubspot", async (req, res) => {
   }
 });
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   logger.error({ err }, "Unhandled error");
   res.status(500).send("internal error");

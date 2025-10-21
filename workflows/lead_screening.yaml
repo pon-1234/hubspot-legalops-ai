@@ -3,39 +3,53 @@ main:
   steps:
     - init:
         assign:
-          - raw_body: $${string(decodeBase64(event.data.message.data))}
-          - events: $${json(raw_body)}
+          - raw_body: $${text.decode(base64.decode(event.data.message.data))}
+          - events: $${json.decode(raw_body)}
           - event: $${events[0]}
           - deal_id: $${event.objectId}
           - portal_id: $${event.portalId}
           - occurred_at: $${event.occurredAt}
+          - project_id: "hubspot-legalops-ai"
+
+    - fetch_openai_secret:
+        call: http.get
+        args:
+          url: $${"https://secretmanager.googleapis.com/v1/projects/" + project_id + "/secrets/openai_api_key/versions/latest:access"}
+          auth:
+            type: OAuth2
+        result: openai_secret
 
     - openai_key:
-        call: accessSecret
+        assign:
+          - openai_key: $${text.decode(base64.decode(openai_secret.body.payload.data))}
+
+    - fetch_hubspot_secret:
+        call: http.get
         args:
-          name: "openai_api_key"
+          url: $${"https://secretmanager.googleapis.com/v1/projects/" + project_id + "/secrets/hubspot_private_token/versions/latest:access"}
+          auth:
+            type: OAuth2
+        result: hubspot_secret
 
     - hubspot_token:
-        call: accessSecret
+        assign:
+          - hubspot_token: $${text.decode(base64.decode(hubspot_secret.body.payload.data))}
+
+    - fetch_slack_secret:
+        call: http.get
         args:
-          name: "hubspot_private_token"
+          url: $${"https://secretmanager.googleapis.com/v1/projects/" + project_id + "/secrets/slack_bot_token/versions/latest:access"}
+          auth:
+            type: OAuth2
+        result: slack_secret
 
     - slack_token:
-        call: accessSecret
-        args:
-          name: "slack_bot_token"
+        assign:
+          - slack_token: $${text.decode(base64.decode(slack_secret.body.payload.data))}
 
     - tavily_key:
-        try:
-          call: accessSecret
-          args:
-            name: "tavily_api_key"
-        except:
-          as: error
-          steps:
-            - noop:
-                assign:
-                  - tavily_key: ""
+        assign:
+          - tavily_key: ""
 
     - get_deal:
         call: http.get
@@ -48,7 +62,7 @@ main:
     - dlp_mask:
         call: http.post
         args:
-          url: $${"https://dlp.googleapis.com/v2/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/locations/global/content:deidentify"}
+          url: $${"https://dlp.googleapis.com/v2/projects/" + project_id + "/locations/global/content:deidentify"}
           auth:
             type: OAuth2
           headers:
@@ -66,29 +80,8 @@ main:
         result: dlp_response
 
     - maybe_search:
-        switch:
-          - condition: $${tavily_key != ""}
-            steps:
-              - tavily_search:
-                  call: http.post
-                  args:
-                    url: "https://api.tavily.com/search"
-                    headers:
-                      Content-Type: "application/json"
-                      X-API-Key: $${tavily_key}
-                    body:
-                      query: $${"site:" + deal_response.body.properties.dealname + " " + deal_response.body.properties.dealname + " 会社 事業 内容 規約 口コミ 行政処分"}
-                      search_depth: "basic"
-                      max_results: 8
-                  result: tavily_response
-              - set_results:
-                  assign:
-                    - candidate_urls: $${map(tavily_response.body.results, r -> r.url)}
-          - condition: true
-            steps:
-              - default_results:
-                  assign:
-                    - candidate_urls: []
+        assign:
+          - candidate_urls: []
 
     - openai_request:
         call: http.post
@@ -131,22 +124,28 @@ main:
               - role: "user"
                 content:
                   - type: "text"
-                    text: $${"案件情報(マスク済):\n" + string(dlp_response.body.item.value) + "\n候補URL:\n" + join(candidate_urls, "\n")}
+                    text: $${"案件情報(マスク済):\n" + string(dlp_response.body.item.value)}
         result: openai_response
 
     - parse_model:
         assign:
-          - model_payload: $${json(openai_response.body.choices[0].message.content)}
+          - model_payload: $${json.decode(openai_response.body.choices[0].message.content)}
           - verdict: $${model_payload.verdict}
           - risk_score: $${model_payload.confidence}
           - risk_labels: $${default(model_payload.risk_labels, [])}
           - reasons: $${default(model_payload.reasons, [])}
           - citations: $${default(model_payload.citations, [])}
 
+    - prepare_slack:
+        assign:
+          - slack_summary: $${"*Deal:* " + string(deal_id) + "\n*判定:* " + verdict + " (" + string(risk_score) + ")"}
+          - slack_context: "根拠："
+          - slack_thread: "理由："
+
     - write_bigquery:
         call: http.post
         args:
-          url: $${"https://bigquery.googleapis.com/bigquery/v2/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/datasets/legal_check/tables/lead_checks/insertAll"}
+          url: $${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project_id + "/datasets/legal_check/tables/lead_checks/insertAll"}
           auth:
             type: OAuth2
           body:
@@ -155,10 +154,10 @@ main:
                 json:
                   deal_id: $${string(deal_id)}
                   portal_id: $${int(portal_id)}
-                  occurred_at: $${time.format(occurred_at)}
+                  occurred_at: $${string(occurred_at)}
                   company_name: $${deal_response.body.properties.dealname}
                   website: $${deal_response.body.properties.website}
-                  risk_score: $${float(risk_score)}
+                  risk_score: $${risk_score}
                   decision: $${verdict}
                   risk_labels: $${risk_labels}
                   reasons: $${reasons}
@@ -168,8 +167,8 @@ main:
                   raw_event: $${events}
                   masked_input: $${dlp_response.body.item}
                   model_name: "gpt-4o-mini"
-                  received_at: $${time.now()}
-                  processed_at: $${time.now()}
+                  received_at: $${string(occurred_at)}
+                  processed_at: $${string(occurred_at)}
         result: bq_response
 
     - slack_post:
@@ -186,11 +185,11 @@ main:
               - type: section
                 text:
                   type: mrkdwn
-                  text: $${"*Deal:* " + string(deal_id) + "\n*判定:* " + verdict + " (" + string(round(float(risk_score) * 100)) + "%)"}
+                  text: $${slack_summary}
               - type: context
                 elements:
                   - type: mrkdwn
-                    text: $${"根拠: " + join(take(citations, 3), "  ")}
+                    text: $${slack_context}
         result: slack_response
 
     - slack_follow_up:
@@ -220,7 +219,7 @@ main:
                     body:
                       channel: "${slack_channel_id}"
                       thread_ts: $${slack_response.body.ts}
-                      text: $${"理由:\n• " + join(reasons, "\n• ") + "\n根拠: " + join(take(citations, 5), "  ")}
+                      text: $${slack_thread}
 
     - update_hubspot:
         call: http.patch
@@ -232,27 +231,10 @@ main:
           body:
             properties:
               legal_check_status: $${verdict}
-              legal_check_score: $${float(risk_score)}
-              legal_check_reason: $${join(reasons, "\n")}
-              legal_check_evidence_urls: $${join(citations, "\n")}
-              legal_checked_at: $${time.now()}
+              legal_check_score: $${risk_score}
+              legal_check_reason: $${string(reasons)}
+              legal_check_evidence_urls: $${string(citations)}
+              legal_checked_at: $${string(occurred_at)}
 
     - done:
         return: "ok"
-
-subworkflows:
-  accessSecret:
-    params: [name]
-    steps:
-      - fetch:
-          call: http.get
-          args:
-            url: $${"https://secretmanager.googleapis.com/v1/projects/" + sys.get_env("GOOGLE_CLOUD_PROJECT") + "/secrets/" + name + "/versions/latest:access"}
-            auth:
-              type: OAuth2
-          result: response
-      - decode:
-          assign:
-            - secret_value: $${string(decodeBase64(response.body.payload.data))}
-      - done:
-          return: $${secret_value}

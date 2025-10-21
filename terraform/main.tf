@@ -153,6 +153,12 @@ resource "google_project_iam_member" "webhook_pubsub_publisher" {
   member  = "serviceAccount:${google_service_account.webhook.email}"
 }
 
+resource "google_secret_manager_secret_iam_member" "webhook_secret_accessor" {
+  secret_id = google_secret_manager_secret.managed["hubspot_app_secret"].id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.webhook.email}"
+}
+
 resource "google_project_iam_member" "workflow_secret_accessor" {
   project = var.project_id
   role    = "roles/secretmanager.secretAccessor"
@@ -236,9 +242,9 @@ resource "google_cloud_run_service_iam_member" "public_invoker" {
 
 # Workflows definition
 resource "google_workflows_workflow" "screening" {
-  name     = "lead-screening"
+  name   = "lead-screening"
   project  = var.project_id
-  location = var.region
+  region = var.region
 
   description = "HubSpot deal screening workflow (DLP + OpenAI + Slack)."
 

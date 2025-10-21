@@ -1,0 +1,12 @@
+# Node / TypeScript artifacts
+services/hubspot-webhook/node_modules/
+services/hubspot-webhook/dist/
+
+# Terraform local state and configs
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.tfstate*
+terraform/terraform.tfvars
+
+# IDE / OS noise
+.DS_Store
